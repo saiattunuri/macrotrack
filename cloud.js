@@ -1,16 +1,21 @@
-// Optional Firebase configuration. Leave null for local-only operation.
-const config = null; // Replace null with your Firebase web app configuration object.
-if(config){
- const $=id=>document.getElementById(id);
- try{
- const {initializeApp}=await import('https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js');
- const {getAuth,GoogleAuthProvider,signInWithPopup,onAuthStateChanged,signOut}=await import('https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js');
- const {getFirestore,doc,getDoc,setDoc}=await import('https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js');
- const app=initializeApp(config),auth=getAuth(app),db=getFirestore(app);let ref=null;
- const status=s=>$('cloudStatus').textContent=s;
- $('login').disabled=false;$('login').onclick=()=>signInWithPopup(auth,new GoogleAuthProvider()).catch(e=>status(e.message));$('logout').onclick=()=>signOut(auth);
- onAuthStateChanged(auth,u=>{ref=u?doc(db,'macrotrack',u.uid):null;for(const id of ['logout','upload','download'])$(id).hidden=!u;$('login').hidden=!!u;status(u?'Signed in. Use Upload or Load to synchronize explicitly.':'Local storage active.');});
- $('upload').onclick=async()=>{if(!ref||!confirm('Replace cloud backup with current local data?'))return;try{await setDoc(ref,{data:window.getMacroData()});status('Cloud backup saved.')}catch(e){status(e.message)}};
- $('download').onclick=async()=>{if(!ref||!confirm('Replace local data with cloud backup?'))return;try{let s=await getDoc(ref);if(!s.exists())return status('No cloud backup found.');window.setMacroData(s.data().data);status('Cloud backup loaded.')}catch(e){status(e.message)}};
- }catch(e){$('cloudStatus').textContent='Firebase setup error: '+e.message}
-}
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
+import {getAuth,GoogleAuthProvider,signInWithPopup,onAuthStateChanged,signOut} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,collection,getDocsFromServer,doc,writeBatch,Bytes} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
+const config={apiKey:'AIzaSyDwKbOl6Icq8hjvDAO_Utc5SuSFO1CvJsM',authDomain:'macrotrack-personal.firebaseapp.com',projectId:'macrotrack-personal',storageBucket:'macrotrack-personal.firebasestorage.app',messagingSenderId:'428766249745',appId:'1:428766249745:web:9ad8e866af58d3ae6b02b0'};
+const app=initializeApp(config),auth=getAuth(app),db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});
+const $=id=>document.getElementById(id),status=s=>$('cloudStatus').textContent=s;
+let user=null,base=new Map(),active=false,applying=false,busy=false,dirty=false,timer;
+const key=(c,id)=>c+'/'+encodeURIComponent(String(id));
+function snapshot(){const s=window.getMacroData(),m=new Map();for(const [c,a] of [['nutrition',s.entries],['quickAdd',s.quick],['targets',s.goals]])for(const x of a)m.set(key(c,x.id??x.date),x);m.set('settings/main',{tags:s.tags,theme:s.theme});for(const f of window.getFitness()){const {photos,...rest}=f;m.set(key('fitness',f.id),rest);for(const [k,v] of Object.entries(photos))m.set(key('photos',f.id+'_'+k),{milestone:f.id,slot:k,data:v});}return m;}
+const ref=k=>doc(db,'users',user.uid,...k.split('/'));
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+async function imageBytes(data){let im=new Image();im.src=data;await im.decode();let c=document.createElement('canvas'),scale=Math.min(1,1200/Math.max(im.width,im.height));for(let i=0;i<8;i++){c.width=Math.max(1,Math.round(im.width*scale));c.height=Math.max(1,Math.round(im.height*scale));c.getContext('2d').drawImage(im,0,0,c.width,c.height);let b=await new Promise(r=>c.toBlob(r,'image/jpeg',.75));if(b&&b.size<700000)return Bytes.fromUint8Array(new Uint8Array(await b.arrayBuffer()));scale*=.7;}throw Error('Photo too large');}
+async function read(){let m=new Map();for(const c of ['nutrition','quickAdd','targets','settings','fitness','photos']){let q=await getDocsFromServer(collection(db,'users',user.uid,c));for(const d of q.docs){let v=d.data();if(c==='photos')v.data='data:image/jpeg;base64,'+v.data.toBase64();m.set(c+'/'+d.id,v);}}return m;}
+async function apply(m){applying=true;try{let s={...window.getMacroData(),entries:[],quick:[],goals:[]},f=[];for(const [k,v] of m){let c=k.split('/')[0];if(c==='nutrition')s.entries.push(v);if(c==='quickAdd')s.quick.push(v);if(c==='targets')s.goals.push(v);if(c==='settings')Object.assign(s,v);if(c==='fitness')f.push({...v,photos:{}});}for(const [k,v] of m)if(k.startsWith('photos/')){let x=f.find(x=>x.id===v.milestone);if(x)x.photos[v.slot]=v.data;}if(!s.goals.length)s.goals=window.getMacroData().goals;window.setMacroData(s);await window.setFitness(f);}finally{applying=false;}}
+async function sync(){if(!active||busy||!dirty)return;busy=true;dirty=false;try{let now=snapshot(),ops=[];for(const [k,v] of now)if(!same(v,base.get(k)))ops.push([k,v]);for(const k of base.keys())if(!now.has(k))ops.push([k,null]);for(let i=0;i<ops.length;i+=20){let b=writeBatch(db);for(const [k,v] of ops.slice(i,i+20)){if(v===null)b.delete(ref(k));else b.set(ref(k),k.startsWith('photos/')?{...v,data:await imageBytes(v.data)}:v);}await b.commit();}base=now;status('Synced · '+user.email);}catch(e){dirty=true;status('Sync pending: '+e.message);}finally{busy=false;if(dirty&&navigator.onLine)timer=setTimeout(sync,15000);}}
+window.cloudSave=()=>{if(active&&!applying){dirty=true;clearTimeout(timer);timer=setTimeout(sync,600);status('Changes pending sync…');}};
+$('login').disabled=false;$('login').onclick=()=>signInWithPopup(auth,new GoogleAuthProvider()).catch(e=>status(e.message));
+$('logout').onclick=async()=>{if(busy||dirty){alert('Wait for pending sync before signing out.');return;}if(confirm('Sign out and clear this device’s displayed records? Export backups first if needed.')){active=false;applying=true;try{await apply(new Map([['targets/default',{date:'0001-01-01',v:[2300,160,269,65,30]}],['settings/main',{tags:['Breakfast','Lunch','Dinner','Snacks','Pre-workout','Post-workout','Other'],theme:'dark'}]]));await signOut(auth);}finally{applying=false;}}};
+$('upload').onclick=()=>{dirty=true;sync()};$('download').onclick=async()=>{if(busy||dirty)return alert('Sync pending.');try{base=await read();await apply(base);base=snapshot();status('Refreshed from cloud');}catch(e){status(e.message)}};
+onAuthStateChanged(auth,async u=>{active=false;user=u;for(const id of ['logout','upload','download'])$(id).hidden=!u;$('login').hidden=!!u;if(!u){status('Local mode · sign in to sync');return;}try{await window.fitReady;let local=snapshot(),remote=await read();if(remote.size){if(!confirm('Load your cloud records? Existing local records will be replaced. Cancel to stay disconnected and export a backup.')){status('Cloud disconnected. Sign out and sign in again to retry.');return;}await apply(remote);base=snapshot();}else{if(!confirm('Upload this device’s existing records to your Google account?')){status('Migration cancelled. Sign out and sign in again to retry.');return;}base=new Map();dirty=true;}active=true;status('Connected · '+u.email);if(dirty)sync();}catch(e){status('Connection failed: '+e.message);}});
+window.addEventListener('online',()=>{if(dirty)sync()});
